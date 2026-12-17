@@ -4,6 +4,8 @@ import streamlit as st
 
 import agent
 import database
+import digests
+import library
 
 st.set_page_config(page_title="Lumen Analyst", page_icon="📊", layout="wide")
 database.create_database()
@@ -121,6 +123,11 @@ def render_result(m, i):
     with tabs[k + 1]:
         st.code(m["sql"], language="sql")
         st.caption(f"{len(df):,} rows · read-only execution")
+
+    if st.button("☆ Save question", key=f"save{i}"):
+        library.save_question(m["question"])
+        st.toast("Saved to your library")
+
     if m["plan"].get("follow_ups"):
         cols = st.columns(len(m["plan"]["follow_ups"][:3]))
         for j, (c, q) in enumerate(zip(cols, m["plan"]["follow_ups"][:3])):
@@ -133,7 +140,8 @@ def render_result(m, i):
 with st.sidebar:
     st.markdown('<div class="brand"><div class="logo">◆</div>Lumen Analyst</div>', unsafe_allow_html=True)
     st.markdown('<div class="side-label">Workspace</div>', unsafe_allow_html=True)
-    page = st.radio("nav", ["Ask your data", "Dashboard", "Data explorer", "Audit log"], label_visibility="collapsed")
+    page = st.radio("nav", ["Ask your data", "Dashboard", "Saved questions", "Report digests", "Data explorer", "Audit log"],
+                    key="nav", label_visibility="collapsed")
     st.markdown('<div class="side-label">Session</div>', unsafe_allow_html=True)
     if st.button("New conversation", width="stretch"):
         st.session_state.messages = []
@@ -217,6 +225,12 @@ elif page == "Data explorer":
         with st.expander(f"{t} · {info['rows']:,} rows"):
             st.caption(", ".join(f"{c['name']} ({c['type']})" for c in info["columns"]))
             st.dataframe(agent.run_query(f"SELECT * FROM {t} LIMIT 10"), width="stretch", hide_index=True)
+
+elif page == "Saved questions":
+    library.render()
+
+elif page == "Report digests":
+    digests.render()
 
 else:
     st.title("Audit log")

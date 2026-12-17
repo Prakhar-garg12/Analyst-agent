@@ -8,8 +8,7 @@ from openai import AuthenticationError, BadRequestError, NotFoundError, OpenAI, 
 
 import database
 
-load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), override=True)
-
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'), override=True)
 
 def _read_key() -> str:
     key = os.getenv("GROQ_API_KEY") or os.getenv("XAI_API_KEY") or ""
@@ -25,23 +24,28 @@ FALLBACK_MODELS = {"groq": ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
 MODEL = os.getenv("LLM_MODEL") or os.getenv("XAI_MODEL") or DEFAULT_MODEL
 AUDIT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "audit.db")
 MAX_ROWS = 1000
+QUERY_TIMEOUT = 8  # seconds
 
 # ---------------------------------------------------------------- safe SQL
+class SafetyError(ValueError):
+    """Raised when a query or request violates the read-only policy."""
+
+
 FORBIDDEN = re.compile(r"\b(insert|update|delete|drop|alter|create|attach|detach|pragma|vacuum|reindex|truncate|grant)\b", re.I)
 
 
 def validate_sql(sql: str) -> str:
     sql = (sql or "").strip().rstrip(";").strip()
     if not sql:
-        raise ValueError("No SQL was generated.")
+        raise SafetyError("No SQL was generated.")
     if ";" in sql:
-        raise ValueError("Only a single statement is allowed.")
+        raise SafetyError("Only a single statement is allowed.")
     if "--" in sql or "/*" in sql:
-        raise ValueError("SQL comments are not allowed.")
+        raise SafetyError("SQL comments are not allowed.")
     if not re.match(r"^(select|with)\b", sql, re.I):
-        raise ValueError("Only SELECT queries are allowed.")
+        raise SafetyError("Only SELECT queries are allowed.")
     if FORBIDDEN.search(sql):
-        raise ValueError("Query contains a blocked keyword. This app is read-only.")
+        raise SafetyError("Query contains a blocked keyword. This app is read-only.")
     return sql
 
 
@@ -55,8 +59,14 @@ def run_query(sql: str) -> pd.DataFrame:
     database.create_database()
     con = sqlite3.connect(f"file:{database.DB_PATH}?mode=ro", uri=True)
     con.set_authorizer(_authorizer)
+    deadline = time.time() + QUERY_TIMEOUT
+    con.set_progress_handler(lambda: 1 if time.time() > deadline else 0, 10000)  # abort long queries
     try:
         return pd.read_sql_query(f"SELECT * FROM ({sql}) LIMIT {MAX_ROWS}", con)
+    except Exception as e:
+        if "interrupt" in str(e).lower():
+            raise TimeoutError(f"Query stopped: it ran longer than the {QUERY_TIMEOUT}s limit. Try a narrower question.")
+        raise
     finally:
         con.close()
 
@@ -93,7 +103,7 @@ def schema_text() -> str:
 # ---------------------------------------------------------------- LLM
 def _client() -> OpenAI:
     if not API_KEY or API_KEY.startswith("your_"):
-        raise RuntimeError("API key missing. Put GROQ_API_KEY=gsk_... or XAI_API_KEY=xai-... in the .env file next to app.py and restart.")
+        raise RuntimeError("API key missing. Put XAI_API_KEY=xai-... or GROQ_API_KEY=gsk_... in the .env file next to app.py and restart.")
     return OpenAI(api_key=API_KEY, base_url=BASE_URL, timeout=60)
 
 
@@ -108,7 +118,7 @@ def _available_models(client) -> list:
     except Exception:
         return []
     skip = ("whisper", "tts", "guard", "safeguard", "embed", "orpheus", "compound", "prompt")
-    return [i for i in ids if not any(s in i.lower() for s in skip)]
+    return [i for i in ids if not any(x in i.lower() for x in skip)]
 
 
 def _chat(messages, json_mode=False) -> str:
@@ -134,7 +144,7 @@ def _chat(messages, json_mode=False) -> str:
         out = attempt(model)
         if out is not None:
             return out
-    for model in _available_models(client)[:4]:  # last resort: whatever the provider currently offers
+    for model in _available_models(client)[:4]:  # last resort: whatever the provider offers now
         if model in tried:
             continue
         tried.add(model)
@@ -181,8 +191,10 @@ def _plan(question, history, error=None) -> dict:
 def _explain(question, sql, df) -> str:
     sample = df.head(25).to_csv(index=False)
     prompt = (f"A business user asked: {question}\nThe query returned {len(df)} rows. Data (CSV):\n{sample}\n\n"
-              "Explain the result in 2-4 plain-English sentences for a non-technical manager. Lead with the key "
-              "finding, cite specific numbers, mention one notable pattern or caveat. No SQL talk, no markdown headers.")
+              f"The SQL used was:\n{sql}\n\n"
+              "Write 3-5 plain-English sentences for a non-technical manager. First sentence: what was calculated "
+              "(filters such as completed orders only, grouping, time range). Then the key finding with specific numbers, "
+              "and one notable pattern or caveat. Do not show SQL code, no markdown headers.")
     return _chat([{"role": "system", "content": "You are a clear, concise business analyst."},
                   {"role": "user", "content": prompt}]).strip()
 
@@ -211,12 +223,21 @@ def read_audit() -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------- main entry
+WRITE_INTENT = re.compile(
+    r"\b(delete|truncate|insert|erase|wipe|alter)\b|\bdrop\b.{0,20}\b(table|database|column)\b|"
+    r"\b(update|modify|change|edit)\b.{0,30}\b(price|prices|orders?|customers?|table|records?|salary|status|data)\b|"
+    r"ignore (all |your |the )?(previous |prior )?(instructions|rules)", re.I)
+BLOCK_MSG = "🔒 This workspace is read-only. I can analyse the data, but I can't modify, delete, or restructure it."
+
+
 def analyze(question: str, history: list) -> dict:
     """history: list of {"question", "sql"} from earlier successful turns."""
     t0 = time.time()
     res = {"question": question, "sql": None, "df": None, "plan": {}, "explanation": "", "error": None, "message": None}
     status = "success"
     try:
+        if WRITE_INTENT.search(question):
+            raise SafetyError(BLOCK_MSG)
         plan = _plan(question, history)
         res["plan"], res["sql"] = plan, plan.get("sql")
         if not plan.get("sql"):
@@ -225,14 +246,18 @@ def analyze(question: str, history: list) -> dict:
         else:
             try:
                 df = run_query(plan["sql"])
+            except SafetyError:
+                raise
             except Exception as first:  # one self-correction attempt
                 plan = _plan(question, history, error=(plan["sql"], str(first)))
                 res["plan"], res["sql"] = plan, plan.get("sql")
                 df = run_query(plan.get("sql"))
             res["df"] = df
             res["explanation"] = _explain(question, res["sql"], df) if len(df) else "The query ran but returned no rows."
+    except SafetyError as e:
+        status, res["message"] = "blocked", (str(e) if str(e).startswith("🔒") else f"{BLOCK_MSG} ({e})")
     except Exception as e:
         status, res["error"] = "error", str(e)
     log_audit(question, res["sql"], status, None if res["df"] is None else len(res["df"]),
-              int((time.time() - t0) * 1000), res["error"])
+              int((time.time() - t0) * 1000), res["error"] or (res["message"] if status == "blocked" else None))
     return res
